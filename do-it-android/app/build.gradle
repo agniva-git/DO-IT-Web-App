@@ -7,8 +7,10 @@ android {
         applicationId "com.agniva.doit"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        def ciVersionCode = (project.findProperty("versionCode") ?: System.getenv("DO_IT_VERSION_CODE") ?: "1").toInteger()
+        def ciVersionName = (project.findProperty("versionName") ?: System.getenv("DO_IT_VERSION_NAME") ?: "1.0").toString()
+        versionCode ciVersionCode
+        versionName ciVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

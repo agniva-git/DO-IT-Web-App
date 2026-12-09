@@ -1,108 +1,235 @@
 import { useEffect, useState } from 'react'
 import { isNativePlatform } from '../../context/AuthContext.jsx'
 
-const DISMISSED_KEY = 'do_it_dismissed_update'
-const DISMISS_DURATION_MS = 2 * 60 * 60 * 1000 // 2 hours
+const DISMISSED_VERSION_KEY = 'do_it_dismissed_apk_version'
+const VERSION_JSON_URL =
+  'https://github.com/agniva-git/DO-IT-Web-App/releases/download/latest-apk/version.json'
+const GITHUB_RELEASE_API_URL =
+  'https://api.github.com/repos/agniva-git/DO-IT-Web-App/releases/tags/latest-apk'
+const DEFAULT_APK_URL =
+  'https://github.com/agniva-git/DO-IT-Web-App/releases/download/latest-apk/DO-IT.apk'
+
+function wasVersionDismissed(versionKey) {
+  try {
+    return localStorage.getItem(DISMISSED_VERSION_KEY) === String(versionKey)
+  } catch {
+    return false
+  }
+}
 
 export default function UpdateBanner() {
-  const [updateAvailable, setUpdateAvailable] = useState(false)
+  const isNative = isNativePlatform()
   const [releaseInfo, setReleaseInfo] = useState(null)
   const [dismissed, setDismissed] = useState(false)
+  const [installState, setInstallState] = useState('idle') // idle | downloading | installing | permission_required | error
+  const [progress, setProgress] = useState(0)
+  const [statusMessage, setStatusMessage] = useState('')
 
   useEffect(() => {
-    // Check if dismissed recently
-    try {
-      const dismissedAt = localStorage.getItem(DISMISSED_KEY)
-      if (dismissedAt && Date.now() - parseInt(dismissedAt, 10) < DISMISS_DURATION_MS) {
-        setDismissed(true)
-        return
+    if (!isNative) return
+
+    const nativeBridge = typeof window !== 'undefined' ? window.DoItNative : undefined
+
+    const handleApkVersionEvent = (event) => {
+      const info = event.detail
+      if (!info || typeof info.versionCode !== 'number') return
+      const installedCode = nativeBridge ? Number(nativeBridge.getVersionCode()) || 1 : 1
+      if (info.versionCode > installedCode && !wasVersionDismissed(info.versionCode)) {
+        setReleaseInfo({
+          versionCode: info.versionCode,
+          versionName: info.versionName || `build ${info.versionCode}`,
+          downloadUrl: info.apkUrl || DEFAULT_APK_URL,
+          isLegacyBridge: !nativeBridge
+        })
       }
-    } catch {
-      // ignore
     }
+
+    const handleApkUpdateEvent = (event) => {
+      const detail = event.detail || {}
+      if (detail.status === 'downloading') {
+        setInstallState('downloading')
+        setProgress(Number(detail.progress) || 0)
+        setStatusMessage('')
+      } else if (detail.status === 'installing') {
+        setInstallState('installing')
+        setProgress(100)
+        setStatusMessage('Opening Android installer…')
+      } else if (detail.status === 'permission_required') {
+        setInstallState('permission_required')
+        setStatusMessage('Enable "Allow from this source", then tap Retry.')
+      } else if (detail.status === 'error') {
+        setInstallState('error')
+        setStatusMessage(detail.message || 'Download failed.')
+      }
+    }
+
+    window.addEventListener('doit-apk-version', handleApkVersionEvent)
+    window.addEventListener('doit-apk-update', handleApkUpdateEvent)
 
     const checkUpdates = async () => {
+      // 1. If native updater bridge is available, check version.json natively (no CORS / rate limits)
+      if (nativeBridge && typeof nativeBridge.checkApkUpdate === 'function') {
+        nativeBridge.checkApkUpdate(VERSION_JSON_URL)
+      }
+
+      // 2. Also inspect GitHub release metadata as a fallback (and for legacy APKs without DoItNative)
       try {
-        const isNative = isNativePlatform()
-        // Only trigger release check if native APK or explicitly interested
-        const res = await fetch(
-          'https://api.github.com/repos/agniva-git/DO-IT-Web-App/releases/tags/latest-apk',
-          { headers: { Accept: 'application/vnd.github.v3+json' } }
-        )
+        const res = await fetch(GITHUB_RELEASE_API_URL, {
+          headers: { Accept: 'application/vnd.github.v3+json' },
+          cache: 'no-store'
+        })
         if (!res.ok) return
         const data = await res.json()
-        const publishedAt = new Date(data.published_at).getTime()
+        const apkAsset = (data.assets || []).find((a) => a.name.endsWith('.apk'))
+        const downloadUrl = apkAsset?.browser_download_url || DEFAULT_APK_URL
 
-        // Current build time injected by Vite
-        const buildTimeStr = typeof __APP_BUILD_TIME__ !== 'undefined' ? __APP_BUILD_TIME__ : '2026-09-01T00:00:00Z'
-        const currentBuildTime = new Date(buildTimeStr).getTime()
-
-        // If published at least 3 minutes after this APK/web build was compiled
-        if (publishedAt > currentBuildTime + 3 * 60 * 1000) {
-          const apkAsset = (data.assets || []).find((a) => a.name.endsWith('.apk'))
-          setReleaseInfo({
-            downloadUrl:
-              apkAsset?.browser_download_url ||
-              'https://github.com/agniva-git/DO-IT-Web-App/releases/download/latest-apk/DO-IT.apk',
-            publishedDate: new Date(data.published_at).toLocaleDateString(),
-            isNative
-          })
-          setUpdateAvailable(true)
+        // Legacy APK (compiled before DoItNative existed) — prompt once to upgrade to the auto-updating APK
+        if (!nativeBridge) {
+          const legacyKey = apkAsset?.updated_at || data.updated_at || 'legacy-upgrade'
+          if (!wasVersionDismissed(legacyKey)) {
+            setReleaseInfo({
+              versionCode: legacyKey,
+              versionName: 'latest',
+              downloadUrl,
+              isLegacyBridge: true
+            })
+          }
+          return
         }
-      } catch (err) {
-        // Silently catch network failures or GitHub API rate limits
+
+        // Parse versionCode from release body if version.json check didn't populate yet
+        const match = (data.body || '').match(/versionCode\s+`?(\d+)`?/i)
+        if (match) {
+          const remoteCode = parseInt(match[1], 10)
+          const installedCode = Number(nativeBridge.getVersionCode()) || 1
+          if (remoteCode > installedCode && !wasVersionDismissed(remoteCode)) {
+            setReleaseInfo((prev) =>
+              prev || {
+                versionCode: remoteCode,
+                versionName: data.name || `build ${remoteCode}`,
+                downloadUrl,
+                isLegacyBridge: false
+              }
+            )
+          }
+        }
+      } catch {
+        // Silently ignore offline / rate-limit errors
       }
     }
 
-    // Check after 2 seconds to not block initial page load
-    const timer = setTimeout(checkUpdates, 2000)
-    return () => clearTimeout(timer)
-  }, [])
+    const timer = setTimeout(checkUpdates, 1500)
+    return () => {
+      clearTimeout(timer)
+      window.removeEventListener('doit-apk-version', handleApkVersionEvent)
+      window.removeEventListener('doit-apk-update', handleApkUpdateEvent)
+    }
+  }, [isNative])
 
   const handleDismiss = () => {
     try {
-      localStorage.setItem(DISMISSED_KEY, Date.now().toString())
+      if (releaseInfo?.versionCode) {
+        localStorage.setItem(DISMISSED_VERSION_KEY, String(releaseInfo.versionCode))
+      }
     } catch {
       // ignore
     }
     setDismissed(true)
   }
 
-  const handleDownload = () => {
-    if (releaseInfo?.downloadUrl) {
-      window.open(releaseInfo.downloadUrl, '_system') || (window.location.href = releaseInfo.downloadUrl)
+  const handleUpdate = () => {
+    if (!releaseInfo?.downloadUrl) return
+    const nativeBridge = typeof window !== 'undefined' ? window.DoItNative : undefined
+
+    if (nativeBridge && typeof nativeBridge.downloadAndInstallApk === 'function') {
+      nativeBridge.downloadAndInstallApk(releaseInfo.downloadUrl)
+      return
+    }
+
+    // Legacy APK fallback: trigger external browser/download
+    const opened = window.open(releaseInfo.downloadUrl, '_blank', 'noopener,noreferrer')
+    if (!opened) {
+      window.location.href = releaseInfo.downloadUrl
     }
   }
 
-  if (!updateAvailable || dismissed) return null
+  const handleOpenBrowser = () => {
+    if (!releaseInfo?.downloadUrl) return
+    const nativeBridge = typeof window !== 'undefined' ? window.DoItNative : undefined
+    if (nativeBridge && typeof nativeBridge.openExternalUrl === 'function') {
+      nativeBridge.openExternalUrl(releaseInfo.downloadUrl)
+    } else {
+      window.location.href = releaseInfo.downloadUrl
+    }
+  }
+
+  if (!isNative || !releaseInfo || dismissed) return null
 
   return (
-    <div className="bg-primary/20 border-b border-primary/40 px-3.5 py-2.5 sm:px-6 flex items-center justify-between gap-3 text-xs sm:text-sm animate-fade-in">
-      <div className="flex items-center gap-2 min-w-0">
-        <span className="flex-shrink-0 text-base">🚀</span>
-        <p className="text-paper truncate">
-          <span className="font-semibold text-accent">New DO-IT update ready!</span>{' '}
-          <span className="hidden sm:inline text-paper/70">
-            {releaseInfo?.isNative ? 'Install the latest APK for new features & speed fixes.' : 'Latest version is available.'}
-          </span>
-        </p>
+    <div className="bg-[#0B1D3A]/95 border-b border-focus/35 px-3.5 py-2.5 sm:px-6 flex flex-col gap-1.5 text-xs sm:text-sm">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="flex-shrink-0 text-base">🚀</span>
+          <div className="min-w-0">
+            <p className="text-paper truncate">
+              <span className="font-semibold text-focus">
+                {releaseInfo.isLegacyBridge
+                  ? 'APK update available'
+                  : /^\d/.test(releaseInfo.versionName)
+                  ? `DO-IT v${releaseInfo.versionName} ready`
+                  : `${releaseInfo.versionName} ready`}
+              </span>
+            </p>
+            {statusMessage && (
+              <p className="text-[11px] text-paper/75 truncate">{statusMessage}</p>
+            )}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 flex-shrink-0">
+          {installState === 'error' ? (
+            <button
+              type="button"
+              onClick={handleOpenBrowser}
+              className="px-2.5 py-1 bg-focus text-ink font-semibold rounded-md shadow transition active:scale-95"
+            >
+              Open in Browser
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleUpdate}
+              disabled={installState === 'downloading' || installState === 'installing'}
+              className="px-2.5 py-1 bg-focus hover:bg-focus/90 disabled:opacity-60 active:scale-95 text-ink font-semibold rounded-md shadow transition"
+            >
+              {installState === 'downloading'
+                ? `${progress}%`
+                : installState === 'installing'
+                ? 'Installing…'
+                : installState === 'permission_required'
+                ? 'Retry'
+                : 'Update APK'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleDismiss}
+            className="p-1 text-paper/50 hover:text-paper rounded transition"
+            aria-label="Dismiss update notification"
+          >
+            ✕
+          </button>
+        </div>
       </div>
 
-      <div className="flex items-center gap-2 flex-shrink-0">
-        <button
-          onClick={handleDownload}
-          className="px-2.5 py-1 bg-primary hover:bg-primary/80 active:scale-95 text-white font-medium rounded-md shadow transition"
-        >
-          {releaseInfo?.isNative ? 'Download APK' : 'Update'}
-        </button>
-        <button
-          onClick={handleDismiss}
-          className="p-1 text-paper/50 hover:text-paper rounded transition"
-          aria-label="Dismiss update notification"
-        >
-          ✕
-        </button>
-      </div>
+      {installState === 'downloading' && (
+        <div className="w-full h-1 bg-[#1B4167]/50 rounded-full overflow-hidden">
+          <div
+            className="h-full bg-focus transition-all duration-200"
+            style={{ width: `${progress}%` }}
+          />
+        </div>
+      )}
     </div>
   )
 }

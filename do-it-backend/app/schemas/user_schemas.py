@@ -24,6 +24,7 @@ class UserCreate(BaseModel):
     # Required for weekly/monthly, ignored for daily (every day, by
     # definition) and for a 'none' fitness goal.
     workout_frequency_count: int | None = Field(default=None, ge=1, le=31)
+    persistent: bool = False
 
     @model_validator(mode="after")
     def _validate_frequency_count(self):
@@ -48,6 +49,7 @@ class UserOut(BaseModel):
     email: EmailStr
     whatsapp_number: str | None = None
     token: str | None = None
+    refresh_token: str | None = None
 
     class Config:
         from_attributes = True

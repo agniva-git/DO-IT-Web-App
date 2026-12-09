@@ -1,6 +1,8 @@
 package com.agniva.doit;
 
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.graphics.Color;
 import android.net.Uri;
@@ -33,6 +35,7 @@ public class MainActivity extends BridgeActivity {
     private static final String ALLOWED_APK_PREFIX = "https://github.com/agniva-git/DO-IT-Web-App/";
     private static final String DEFAULT_VERSION_URL =
         "https://github.com/agniva-git/DO-IT-Web-App/releases/download/latest-apk/version.json";
+    private static final String AUTH_PREFS_NAME = "do_it_auth_vault";
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean isDownloading = new AtomicBoolean(false);
 
@@ -116,6 +119,50 @@ public class MainActivity extends BridgeActivity {
     }
 
     public class DoItNativeBridge {
+        @JavascriptInterface
+        public void saveAuthSession(final String token, final String refreshToken, final String userJson) {
+            try {
+                SharedPreferences prefs = getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+                SharedPreferences.Editor editor = prefs.edit();
+                if (token != null) editor.putString("token", token);
+                if (refreshToken != null) editor.putString("refreshToken", refreshToken);
+                if (userJson != null) editor.putString("userJson", userJson);
+                editor.commit();
+            } catch (Exception ignored) {
+                // Ignore storage write failures
+            }
+        }
+
+        @JavascriptInterface
+        public String getAuthSession() {
+            try {
+                SharedPreferences prefs = getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+                String token = prefs.getString("token", "");
+                String refreshToken = prefs.getString("refreshToken", "");
+                String userJson = prefs.getString("userJson", "");
+                if (token.isEmpty() && refreshToken.isEmpty() && userJson.isEmpty()) {
+                    return "";
+                }
+                JSONObject obj = new JSONObject();
+                obj.put("token", token);
+                obj.put("refreshToken", refreshToken);
+                obj.put("userJson", userJson);
+                return obj.toString();
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void clearAuthSession() {
+            try {
+                SharedPreferences prefs = getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+                prefs.edit().clear().commit();
+            } catch (Exception ignored) {
+                // Ignore
+            }
+        }
+
         @JavascriptInterface
         public int getVersionCode() {
             try {

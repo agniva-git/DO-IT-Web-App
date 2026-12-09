@@ -37,13 +37,24 @@ def decode_token(token: str) -> str | None:
         return None
 
 
+def hash_token(raw_token: str) -> str:
+    """Returns the SHA-256 hex digest of an opaque token."""
+    return hashlib.sha256(raw_token.encode()).hexdigest()
+
+
 def generate_reset_token() -> tuple[str, str]:
     """Returns (raw_token, hash) — the raw token goes in the reset link
     (or, for now, the dev console), only the hash is ever stored in the DB.
     A leaked database can't be used to forge a reset link this way."""
     raw = secrets.token_urlsafe(32)
-    return raw, hashlib.sha256(raw.encode()).hexdigest()
+    return raw, hash_token(raw)
 
 
 def hash_reset_token(raw_token: str) -> str:
-    return hashlib.sha256(raw_token.encode()).hexdigest()
+    return hash_token(raw_token)
+
+
+def generate_refresh_token() -> tuple[str, str]:
+    """Returns (raw_refresh_token, sha256_hash) for persistent device sessions."""
+    raw = secrets.token_urlsafe(48)
+    return raw, hash_token(raw)

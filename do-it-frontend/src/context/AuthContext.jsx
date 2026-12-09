@@ -1,53 +1,43 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react'
-import { Capacitor } from '@capacitor/core'
-import api from '../api/client.js'
+import api, { onAuthEvent, refreshAuthSession } from '../api/client.js'
+import {
+  clearStoredAuth,
+  getStoredRefreshToken,
+  getStoredToken,
+  getStoredUser,
+  isNativePlatform,
+  LAST_ACTIVE_KEY,
+  saveStoredAuth
+} from '../utils/authStorage.js'
+
+export { isNativePlatform }
 
 const AuthContext = createContext(null)
 
-const LAST_ACTIVE_KEY = 'do_it_last_active'
-const CACHED_USER_KEY = 'do_it_cached_user'
-const TOKEN_KEY = 'do_it_token'
-const INACTIVITY_LIMIT_MS = 72 * 60 * 60 * 1000 // 72 hours
+const INACTIVITY_LIMIT_MS = 72 * 60 * 60 * 1000 // 72 hours (web browser only)
 const THROTTLE_MS = 60 * 1000 // update timestamp at most once per minute
 
-export function isNativePlatform() {
-  try {
-    return (
-      Capacitor.isNativePlatform() ||
-      window.location.protocol === 'capacitor:' ||
-      (window.location.protocol === 'http:' && window.location.hostname === 'localhost') ||
-      Boolean(window.androidBridge) ||
-      window.navigator.userAgent.includes('wv')
-    )
-  } catch (_) {
-    return false
-  }
-}
-
 function getInitialState() {
-  try {
-    const cached = localStorage.getItem(CACHED_USER_KEY)
-    if (cached) {
-      const parsed = JSON.parse(cached)
-      if (parsed && parsed.id) {
-        const isNative = isNativePlatform()
-        // If on web browser (desktop/mobile browser), check 72-hour inactivity
-        if (!isNative) {
-          const lastActive = parseInt(localStorage.getItem(LAST_ACTIVE_KEY) || '0', 10)
-          if (lastActive > 0 && Date.now() - lastActive > INACTIVITY_LIMIT_MS) {
-            localStorage.removeItem(CACHED_USER_KEY)
-            localStorage.removeItem(TOKEN_KEY)
-            localStorage.removeItem(LAST_ACTIVE_KEY)
-            return { user: null, status: 'unauthenticated' }
-          }
-        }
-        // On native mobile app or active web: hydrate user immediately!
-        return { user: parsed, status: 'authenticated' }
-      }
+  const isNative = isNativePlatform()
+  const cachedUser = getStoredUser()
+
+  if (!isNative) {
+    const lastActive = parseInt(localStorage.getItem(LAST_ACTIVE_KEY) || '0', 10)
+    if (lastActive > 0 && Date.now() - lastActive > INACTIVITY_LIMIT_MS) {
+      clearStoredAuth()
+      return { user: null, status: 'unauthenticated' }
     }
-  } catch (_) {
-    // ignore parse error
   }
+
+  if (cachedUser) {
+    return { user: cachedUser, status: 'authenticated' }
+  }
+
+  // On native, if refreshToken exists in vault without cached user, wait for restore() to fetch user
+  if (isNative && getStoredRefreshToken()) {
+    return { user: null, status: 'checking' }
+  }
+
   return { user: null, status: 'checking' }
 }
 
@@ -56,6 +46,19 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(initial.user)
   const [status, setStatus] = useState(initial.status)
   const lastThrottleRef = useRef(0)
+
+  // Keep React auth state synced with interceptor refreshes/expirations
+  useEffect(() => {
+    return onAuthEvent((event) => {
+      if (event.type === 'refreshed' && event.user) {
+        setUser(event.user)
+        setStatus('authenticated')
+      } else if (event.type === 'expired') {
+        setUser(null)
+        setStatus('unauthenticated')
+      }
+    })
+  }, [])
 
   // ── Activity tracking (web browser only) ──────────────────────────────────
   useEffect(() => {
@@ -86,10 +89,12 @@ export function AuthProvider({ children }) {
       if (!isNative) {
         const lastActive = parseInt(localStorage.getItem(LAST_ACTIVE_KEY) || '0', 10)
         if (lastActive > 0 && Date.now() - lastActive > INACTIVITY_LIMIT_MS) {
-          try { await api.post('/auth/logout') } catch (_) { /* ignore */ }
-          localStorage.removeItem(LAST_ACTIVE_KEY)
-          localStorage.removeItem(CACHED_USER_KEY)
-          localStorage.removeItem(TOKEN_KEY)
+          try {
+            await api.post('/auth/logout', { refresh_token: getStoredRefreshToken() })
+          } catch (_) {
+            /* ignore */
+          }
+          clearStoredAuth()
           if (mounted) {
             setUser(null)
             setStatus('unauthenticated')
@@ -100,37 +105,52 @@ export function AuthProvider({ children }) {
       }
 
       try {
+        // If access token is missing (e.g. WebView evicted localStorage) but refresh token survived, refresh first
+        if (!getStoredToken() && getStoredRefreshToken()) {
+          const refreshed = await refreshAuthSession()
+          if (refreshed && mounted) {
+            setUser(refreshed)
+            setStatus('authenticated')
+            return
+          }
+        }
+
         const res = await api.get('/users/me')
         if (!mounted) return
         setUser(res.data)
         setStatus('authenticated')
-        localStorage.setItem(CACHED_USER_KEY, JSON.stringify(res.data))
+        saveStoredAuth({ user: res.data })
+
+        // Upgrade legacy sessions (logged in before refresh_token existed) transparently
+        if (!getStoredRefreshToken()) {
+          api
+            .post('/auth/session/upgrade', { persistent: isNative })
+            .then((upRes) => {
+              if (upRes.data?.token || upRes.data?.refresh_token) {
+                saveStoredAuth({
+                  token: upRes.data.token,
+                  refreshToken: upRes.data.refresh_token,
+                  user: upRes.data
+                })
+              }
+            })
+            .catch(() => {})
+        }
       } catch (err) {
         if (!mounted) return
 
-        const hasCachedSession = Boolean(
-          localStorage.getItem(CACHED_USER_KEY) || localStorage.getItem(TOKEN_KEY)
-        )
-
-        // On native mobile app, NEVER kick the user out on network/startup hiccups
-        if (isNative && hasCachedSession) {
-          setStatus('authenticated')
+        const httpStatus = err.response?.status
+        // If server explicitly returned 401/403 (after interceptor already tried refreshing if applicable),
+        // the session is genuinely invalid/revoked — never leave a broken zombie session.
+        if (httpStatus === 401 || httpStatus === 403) {
+          clearStoredAuth()
+          setUser(null)
+          setStatus('unauthenticated')
           return
         }
 
-        // On web: if server explicitly says 401 Unauthorized
-        if (err.response?.status === 401) {
-          if (!isNative) {
-            localStorage.removeItem(CACHED_USER_KEY)
-            localStorage.removeItem(TOKEN_KEY)
-            localStorage.removeItem(LAST_ACTIVE_KEY)
-            setUser(null)
-            setStatus('unauthenticated')
-          }
-          return
-        }
-
-        // Server sleeping (Render cold start) or network timeout
+        // Network failure / Render cold-start / offline: keep cached session active!
+        const hasCachedSession = Boolean(getStoredUser() || getStoredToken() || getStoredRefreshToken())
         if (hasCachedSession) {
           setStatus('authenticated')
           if (retryCount < 3) {
@@ -154,36 +174,43 @@ export function AuthProvider({ children }) {
   }, [])
 
   const register = async (payload) => {
-    const res = await api.post('/auth/register', payload)
+    const isNative = isNativePlatform()
+    const res = await api.post('/auth/register', { ...payload, persistent: isNative })
     const userData = res.data
     setUser(userData)
     setStatus('authenticated')
-    localStorage.setItem(CACHED_USER_KEY, JSON.stringify(userData))
-    if (userData.token) {
-      localStorage.setItem(TOKEN_KEY, userData.token)
-    }
+    saveStoredAuth({
+      token: userData.token,
+      refreshToken: userData.refresh_token,
+      user: userData
+    })
     localStorage.setItem(LAST_ACTIVE_KEY, String(Date.now()))
     return userData
   }
 
   const login = async (identifier, password) => {
-    const res = await api.post('/auth/login', { identifier, password })
+    const isNative = isNativePlatform()
+    const res = await api.post('/auth/login', { identifier, password, persistent: isNative })
     const userData = res.data
     setUser(userData)
     setStatus('authenticated')
-    localStorage.setItem(CACHED_USER_KEY, JSON.stringify(userData))
-    if (userData.token) {
-      localStorage.setItem(TOKEN_KEY, userData.token)
-    }
+    saveStoredAuth({
+      token: userData.token,
+      refreshToken: userData.refresh_token,
+      user: userData
+    })
     localStorage.setItem(LAST_ACTIVE_KEY, String(Date.now()))
     return userData
   }
 
   const logout = async () => {
-    try { await api.post('/auth/logout') } catch (_) { /* ignore */ }
-    localStorage.removeItem(TOKEN_KEY)
-    localStorage.removeItem(CACHED_USER_KEY)
-    localStorage.removeItem(LAST_ACTIVE_KEY)
+    const refreshToken = getStoredRefreshToken()
+    try {
+      await api.post('/auth/logout', refreshToken ? { refresh_token: refreshToken } : {})
+    } catch (_) {
+      /* ignore */
+    }
+    clearStoredAuth()
     setUser(null)
     setStatus('unauthenticated')
   }

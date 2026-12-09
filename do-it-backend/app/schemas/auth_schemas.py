@@ -6,6 +6,19 @@ class LoginRequest(BaseModel):
     # server-side against both columns.
     identifier: str
     password: str
+    persistent: bool = False
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
+class UpgradeSessionRequest(BaseModel):
+    persistent: bool = False
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: str | None = None
 
 
 class TokenResponse(BaseModel):

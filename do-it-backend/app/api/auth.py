@@ -1,16 +1,19 @@
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.database.session import get_db
-from app.models.user import User, UserPreferences
+from app.models.user import User, UserPreferences, UserSession
 from app.schemas.auth_schemas import (
     ForgotPasswordRequest,
     LoginRequest,
+    LogoutRequest,
+    RefreshRequest,
     ResetPasswordRequest,
     TokenResponse,
+    UpgradeSessionRequest,
 )
 from app.schemas.user_schemas import (
     ChangePasswordRequest,
@@ -24,9 +27,11 @@ from app.utils.deps import get_current_user
 from app.utils.email import send_password_reset_email
 from app.utils.security import (
     create_access_token,
+    generate_refresh_token,
     generate_reset_token,
     hash_password,
     hash_reset_token,
+    hash_token,
     verify_password,
 )
 
@@ -35,7 +40,7 @@ RESET_TOKEN_VALID_MINUTES = 30
 router = APIRouter(prefix="/auth", tags=["auth"])
 users_router = APIRouter(prefix="/users", tags=["users"])
 
-COOKIE_MAX_AGE = settings.access_token_expire_minutes * 60
+COOKIE_MAX_AGE = settings.access_token_expire_days * 24 * 60 * 60
 
 
 def _set_auth_cookie(response: Response, token: str) -> None:
@@ -53,6 +58,38 @@ def _set_auth_cookie(response: Response, token: str) -> None:
         expires=COOKIE_MAX_AGE,
     )
 
+
+
+def _create_user_session(user_id, persistent: bool, db: Session) -> str:
+    """Creates a revocable refresh session (never expires when persistent=True)."""
+    raw_refresh, token_hash = generate_refresh_token()
+    expires_at = (
+        None
+        if persistent
+        else datetime.utcnow() + timedelta(days=settings.refresh_token_expire_days)
+    )
+    db.add(
+        UserSession(
+            user_id=user_id,
+            refresh_token_hash=token_hash,
+            is_persistent=persistent,
+            expires_at=expires_at,
+        )
+    )
+    db.commit()
+    return raw_refresh
+
+
+def _build_auth_response(
+    user: User, response: Response, db: Session, persistent: bool = False
+) -> UserOut:
+    token = create_access_token(str(user.id))
+    refresh_token = _create_user_session(user.id, persistent, db)
+    _set_auth_cookie(response, token)
+    user_out = UserOut.model_validate(user)
+    user_out.token = token
+    user_out.refresh_token = refresh_token
+    return user_out
 
 
 @router.post("/register", response_model=UserOut, status_code=status.HTTP_201_CREATED)
@@ -93,11 +130,7 @@ def register(payload: UserCreate, response: Response, db: Session = Depends(get_
     db.commit()
     db.refresh(user)
 
-    token = create_access_token(str(user.id))
-    _set_auth_cookie(response, token)
-    user_out = UserOut.model_validate(user)
-    user_out.token = token
-    return user_out
+    return _build_auth_response(user, response, db, persistent=payload.persistent)
 
 
 @router.post("/login", response_model=UserOut)
@@ -114,15 +147,67 @@ def login(payload: LoginRequest, response: Response, db: Session = Depends(get_d
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid credentials")
 
+    return _build_auth_response(user, response, db, persistent=payload.persistent)
+
+
+@router.post("/refresh", response_model=UserOut)
+def refresh_session(
+    payload: RefreshRequest, response: Response, db: Session = Depends(get_db)
+):
+    token_hash = hash_token(payload.refresh_token)
+    session = (
+        db.query(UserSession)
+        .filter(UserSession.refresh_token_hash == token_hash, UserSession.revoked == False)  # noqa: E712
+        .first()
+    )
+    if not session or (
+        session.expires_at is not None and session.expires_at < datetime.utcnow()
+    ):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session expired or revoked")
+
+    user = db.get(User, session.user_id)
+    if not user:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not found")
+
+    session.last_used_at = datetime.utcnow()
+    db.commit()
+
     token = create_access_token(str(user.id))
     _set_auth_cookie(response, token)
     user_out = UserOut.model_validate(user)
     user_out.token = token
+    user_out.refresh_token = payload.refresh_token
     return user_out
 
 
+@router.post("/session/upgrade", response_model=UserOut)
+def upgrade_session(
+    payload: UpgradeSessionRequest,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Issues a persistent refresh_token for already-authenticated legacy sessions."""
+    return _build_auth_response(current_user, response, db, persistent=payload.persistent)
+
+
 @router.post("/logout")
-def logout(response: Response):
+def logout(
+    response: Response,
+    payload: LogoutRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+):
+    if payload and payload.refresh_token:
+        token_hash = hash_token(payload.refresh_token)
+        session = (
+            db.query(UserSession)
+            .filter(UserSession.refresh_token_hash == token_hash)
+            .first()
+        )
+        if session and not session.revoked:
+            session.revoked = True
+            db.commit()
+
     response.delete_cookie(
         key="access_token",
         httponly=True,
